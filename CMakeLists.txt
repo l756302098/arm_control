@@ -43,7 +43,7 @@ if(BUILD_TESTING)
     )
     target_link_libraries(replay_input_test pthread)
     add_test(NAME replay_input COMMAND replay_input_test
-        ${CMAKE_CURRENT_SOURCE_DIR}/config/waypoints.csv)
+        ${CMAKE_CURRENT_SOURCE_DIR}/config/waypoints-is25.csv)
 endif()
 
 # Install configuration

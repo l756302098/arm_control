@@ -9,7 +9,7 @@ namespace openmind::locomotion
 {
 struct ReplayOptions
 {
-    std::string csv_path = "config/waypoints.csv";
+    std::string csv_path = "config/waypoints-is25.csv";
     std::string speed_config_path = "config/speed_fraction.conf";
     double speed_fraction = 0.2;
     size_t loop_count = 1;

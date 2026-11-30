@@ -11,12 +11,12 @@
 ```bash
 cmake -S . -B build
 cmake --build build -j2
-./build/aubo_replay --csv=config/waypoints.csv --speed-fraction=0.2
-./build/aubo_replay --mode=sequential --csv=config/waypoints.csv
-./build/aubo_replay --csv=config/waypoints.csv --loop=30
+./build/aubo_replay --csv=config/waypoints-is25.csv --speed-fraction=0.2
+./build/aubo_replay --mode=sequential --csv=config/waypoints-is25.csv
+./build/aubo_replay --csv=config/waypoints-is25.csv --loop=30
 ```
 
-程序启动后直接连接并执行机械臂轨迹，默认 CSV 为 `config/waypoints.csv`，默认 IP 为 `192.168.192.10`、用户为 `aubo`、密码为 `123456`；可通过 `--csv`、`--ip`、`--user`、`--password` 覆盖。CSV 不需要 `elapsed_ms` 列；旧文件含此列时会忽略其值。执行顺序由 CSV 行序和 `execution_index/execution_total` 分组决定。
+程序启动后直接连接并执行机械臂轨迹，默认 CSV 为 `config/waypoints-is25.csv`，默认 IP 为 `192.168.192.10`、用户为 `aubo`、密码为 `123456`；可通过 `--csv`、`--ip`、`--user`、`--password` 覆盖。CSV 不需要 `elapsed_ms` 列；旧文件含此列时会忽略其值。执行顺序由 CSV 行序和 `execution_index/execution_total` 分组决定。
 
 `--loop=N` 将整份 CSV 重复执行 N 次（默认 1 次，支持 1 至 1000000）。每轮从第一组重新开始；任一组失败或收到 `Ctrl+C` 即停止后续循环。整体速度比例只在开始时设置并读回一次。
 

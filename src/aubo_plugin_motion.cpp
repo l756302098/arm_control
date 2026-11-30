@@ -70,6 +70,23 @@ void validateWaypoints(const std::vector<LocWaypoint>& waypoints, const AuboPlug
     if (config.robot_ip.empty())
         throw std::runtime_error("robot IP required");
 }
+
+void logVector(const char* name, const std::vector<double>& values)
+{
+    if (values.size() != 6)
+    {
+        LOG_WARN("%s has %zu values; expected 6", name, values.size());
+        return;
+    }
+    LOG_INFO("%s=[%.9f, %.9f, %.9f, %.9f, %.9f, %.9f]",
+             name,
+             values[0],
+             values[1],
+             values[2],
+             values[3],
+             values[4],
+             values[5]);
+}
 } // namespace
 
 // MoveX preserves the field plugin's two execution paths: sequential and
@@ -91,6 +108,12 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                 throw std::runtime_error("no robot available");
             auto robot = client.getRobotInterface(names.front());
             auto motion = robot->getMotionControl();
+            auto robot_state = robot->getRobotState();
+            LOG_INFO("MoveX begin: waypoints=%zu mode=%s",
+                     waypoints.size(),
+                     config_.mode == AuboPluginConfig::TrajectoryMode::Blend ? "blend" : "sequential");
+            logVector("actual_start_joints_rad", robot_state->getJointPositions());
+            logVector("actual_start_tcp_pose_m_rad", robot_state->getTcpPose());
             active_stop_ = [motion, robot]() -> Result {
                 // Same SDK stopJoint operation as locomotion's Aubo::StopMotion.
                 double stop_acc = 10.0;
@@ -133,37 +156,44 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                     || state->safety_mode != static_cast<int>(arcs::aubo_sdk::SafetyModeType::Normal))
                     throw std::runtime_error("robot or safety mode changed during motion");
             };
-            auto send = [&](const LocWaypoint& wp, bool blend_enabled) {
+            auto send = [&](const LocWaypoint& wp, size_t point_index, bool blend_enabled) {
                 check_state();
                 const bool joint = wp.space == LocMotionSpace::JOINT;
                 const auto params = resolveParameters(wp, config_, blend_enabled);
-                int code;
-                if (joint)
-                    code = motion->moveJoint(std::get<std::vector<double>>(wp.target),
-                                             params.acceleration,
-                                             params.velocity,
-                                             params.radius,
-                                             0.0);
-                else
-                {
-                    const auto& pose = std::get<LocPose>(wp.target).values;
-                    code = motion->moveLine(std::vector<double>(pose.begin(), pose.end()),
-                                            params.acceleration,
-                                            params.velocity,
-                                            params.radius,
-                                            0.0);
-                }
-                if (code != 0 && code != 13)
-                    throw std::runtime_error("Aubo move failed: " + std::to_string(code));
-                LOG_INFO("Aubo %s command result=%d velocity=%g acceleration=%g radius=%g levels=L%u/L%u/L%u",
-                         joint ? "MoveJ" : "MoveL",
-                         code,
-                         params.velocity,
+                const auto target = joint ? std::get<std::vector<double>>(wp.target)
+                                          : std::vector<double>(std::get<LocPose>(wp.target).values.begin(),
+                                                                std::get<LocPose>(wp.target).values.end());
+                LOG_INFO("SDK call point=%zu/%zu method=%s target=[%.9f, %.9f, %.9f, %.9f, %.9f, %.9f] "
+                         "acceleration=%.9f velocity=%.9f blend_radius=%.9f duration=0 "
+                         "levels=L%u/L%u/L%u",
+                         point_index,
+                         waypoints.size(),
+                         joint ? "moveJoint" : "moveLine",
+                         target[0],
+                         target[1],
+                         target[2],
+                         target[3],
+                         target[4],
+                         target[5],
                          params.acceleration,
+                         params.velocity,
                          params.radius,
                          wp.vel_level,
                          wp.acc_level,
                          wp.blend_level);
+                int code;
+                if (joint)
+                    code = motion->moveJoint(target, params.acceleration, params.velocity, params.radius, 0.0);
+                else
+                    code = motion->moveLine(target, params.acceleration, params.velocity, params.radius, 0.0);
+                LOG_INFO("SDK result point=%zu/%zu method=%s code=%d%s",
+                         point_index,
+                         waypoints.size(),
+                         joint ? "moveJoint" : "moveLine",
+                         code,
+                         code == 13 ? " (MOVE_IGNORE: path too short)" : "");
+                if (code != 0 && code != 13)
+                    throw std::runtime_error("Aubo move failed: " + std::to_string(code));
                 return code == 0;
             };
             auto wait_motion = [&](int target_line) {
@@ -199,10 +229,10 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                 if (config_.mode == AuboPluginConfig::TrajectoryMode::Sequential || waypoints.size() < 2)
                 {
                     LOG_INFO("MoveX sequential, waypoints=%zu", waypoints.size());
-                    for (const auto& wp : waypoints)
+                    for (size_t i = 0; i < waypoints.size(); ++i)
                     {
                         check_state();
-                        if (send(wp, true))
+                        if (send(waypoints[i], i + 1, true))
                             wait_motion(-1);
                     }
                 }
@@ -237,7 +267,7 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                                 const int next_line = line + 1;
                                 if (runtime->setLabel(next_line, "waypoint " + std::to_string(i + 1)) != 0)
                                     throw std::runtime_error("runtime setLabel failed");
-                                if (send(waypoints[i], true))
+                                if (send(waypoints[i], i + 1, true))
                                 {
                                     line = next_line;
                                     any = true;
@@ -271,6 +301,8 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                     throw std::runtime_error("StopMotion failed: " + stopped.message);
                 throw;
             }
+            logVector("actual_end_joints_rad", robot_state->getJointPositions());
+            logVector("actual_end_tcp_pose_m_rad", robot_state->getTcpPose());
             active_stop_ = {};
         }
         catch (...)

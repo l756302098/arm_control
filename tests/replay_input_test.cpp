@@ -12,6 +12,10 @@ using namespace openmind::locomotion;
 int main(int argc, char** argv)
 {
     assert(argc == 2);
+    char* default_options[] = {argv[0]};
+    const auto defaults = ParseReplayOptions(1, default_options);
+    assert(defaults.csv_path == "config/waypoints-is25.csv");
+    assert(std::ifstream(argv[1]).good());
     // Load the field export, including its legacy elapsed_ms column.
     const auto legacy = LoadWaypointGroups(argv[1]);
     assert(legacy.size() == 19);
