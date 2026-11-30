@@ -2,7 +2,9 @@
 
 ## 现场轨迹回放（aubo_replay）
 
-`aubo_replay` 是独立的 C++ `main` 程序，仅链接本仓库自带的 Aubo SDK，不依赖 locomotion 或 OpenMindOS。`include/aubo_plugin.h` 和 `src/aubo_plugin.cpp` 移植了回放所需的 `LocWaypoint::MakeJoint/MakeCartesian` 与 `AuboPlugin::MoveX` 接口；回放程序只通过 `MoveX` 下发轨迹。CSV 中 `type=1` 使用位姿执行 `moveLine`，`type=2` 使用六轴关节角执行 `moveJoint`。位姿单位为米/弧度，关节角单位为弧度。
+`aubo_replay` 是独立的 C++ `main` 程序，仅链接本仓库自带的 Aubo SDK，不依赖 locomotion 或 OpenMindOS。`include/aubo_plugin.h` 暴露移植后的 `AuboPlugin::MoveX` 接口；回放程序只通过该接口下发轨迹。CSV 中 `type=1` 使用位姿执行 `moveLine`，`type=2` 使用六轴关节角执行 `moveJoint`。位姿单位为米/弧度，关节角单位为弧度。
+
+代码按职责划分：`src/aubo_replay.cpp` 负责启动、信号与循环；`src/replay_config.cpp` 解析参数和整体速率配置；`src/waypoint_csv.cpp` 解析和校验轨迹分组；`src/aubo_plugin.cpp` 维护上电、RPC/RTDE 会话及停机；`src/aubo_plugin_motion.cpp` 实现 `MoveX` 下发和完成等待。修改 CSV 解析后可运行 `ctest --test-dir build --output-on-failure`，无需连接机械臂。
 
 这是面向 CSV 回放的独立接口子集，并非 locomotion 原插件的完整移植：它没有 `ServerBase` 参数系统。CSV 中 `execution_index/execution_total` 定义一次下发的完整轨迹组，例如 `1/2, 2/2` 和 `1/4, 2/4, 3/4, 4/4` 是两组；程序分别调用一次 `MoveX`，不会混合相邻组。`vel_ratio`、`acc_ratio`、`blend_ratio` 三列由现场 `bt_debug.log` 对应的 `MoveX` 指令提取，格式为 `L1` 至 `L5`。CSV 每个路点还包含数值列 `vel`、`acc`、`blend`，它们由对应的等级和原始现场配置换算得到；`type=1` 使用 `line_vel_list`、`line_acc_list`、`line_blend_radius_list`，`type=2` 使用对应的 `joint_*` 数组。真机下发直接使用每行绑定的数值。默认对多点组使用混合轨迹，单点组逐点执行；`--mode sequential` 则对所有组逐点执行。混合组最多 9 点，超出会报错。RTDE 订阅 `R1_message`、`line_number` 和机器人/安全/运行状态；控制器消息与安全状态变化会打印到标准错误输出，故障或安全状态异常会中止回放。
 

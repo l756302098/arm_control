@@ -91,6 +91,7 @@ class AuboPlugin
     Result MoveX(const std::vector<LocWaypoint>& waypoints) noexcept;
 
   private:
+    void ensureRtde();
     AuboPluginConfig config_;
     std::function<Result()> active_stop_;
     struct Session;

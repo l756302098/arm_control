@@ -22,10 +22,29 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include
 add_executable(aubo_math src/aubo_math.cpp)
 target_link_libraries(aubo_math ${COMMON_LIBS})
 
-add_executable(aubo_replay src/aubo_replay.cpp src/aubo_plugin.cpp src/log.c)
+add_executable(aubo_replay
+    src/aubo_replay.cpp
+    src/replay_config.cpp
+    src/waypoint_csv.cpp
+    src/aubo_plugin.cpp
+    src/aubo_plugin_motion.cpp
+    src/log.c
+)
 target_include_directories(aubo_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(aubo_replay ${COMMON_LIBS} pthread)
 set_target_properties(aubo_replay PROPERTIES BUILD_RPATH "${AUBO_SDK_DIR}/lib")
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(replay_input_test
+        tests/replay_input_test.cpp
+        src/replay_config.cpp
+        src/waypoint_csv.cpp
+    )
+    target_link_libraries(replay_input_test pthread)
+    add_test(NAME replay_input COMMAND replay_input_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/config/waypoints.csv)
+endif()
 
 # Install configuration
 # Set installation prefix
@@ -44,6 +63,9 @@ install(TARGETS aubo_math aubo_replay
 install(DIRECTORY config/
     DESTINATION config
 )
+
+# Ship operator instructions at the root of the install tree.
+install(FILES INSTALL_README.md DESTINATION . RENAME README.md)
 
 # Install header files
 install(DIRECTORY include/

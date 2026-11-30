@@ -1,12 +1,8 @@
-#include "aubo_plugin.h"
+#include "aubo_plugin_internal.h"
 #include "log.h"
 
 #include <aubo/error_stack/error_stack.h>
-#include <aubo_sdk/rpc.h>
-#include <aubo_sdk/rtde.h>
 
-#include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -17,23 +13,6 @@
 
 namespace openmind::locomotion
 {
-struct RtdeState
-{
-    std::atomic<bool> received{false};
-    std::atomic<int> robot_mode{-1};
-    std::atomic<int> safety_mode{-1};
-    std::atomic<int> line_number{0};
-    std::atomic<bool> line_received{false};
-    std::atomic<bool> fault{false};
-};
-
-struct AuboPlugin::Session
-{
-    std::shared_ptr<arcs::aubo_sdk::RpcClient> rpc;
-    std::shared_ptr<arcs::aubo_sdk::RtdeClient> rtde;
-    std::shared_ptr<RtdeState> state;
-};
-
 LocWaypoint
 LocWaypoint::MakeJoint(const std::vector<double>& joints, uint16_t vel, uint16_t acc, uint16_t blend, uint16_t duration)
 {
@@ -231,322 +210,88 @@ Result AuboPlugin::SetSpeedFraction(double fraction, double& actual) noexcept
     }
 }
 
-Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
+void AuboPlugin::ensureRtde()
 {
+    if (!session_ || !session_->rpc || !session_->rpc->hasConnected())
+        throw std::runtime_error("RPC session is not initialized; call SetSpeedFraction first");
+    if (session_->rtde)
+    {
+        if (!session_->rtde->hasConnected())
+            throw std::runtime_error("RTDE session disconnected");
+        return;
+    }
+    auto state = std::make_shared<RtdeState>();
+    auto rtde = std::make_shared<arcs::aubo_sdk::RtdeClient>();
+    // Retain both client and callback state only after all subscriptions succeed.
     try
     {
-        if (waypoints.empty())
-            return {1, "waypoints empty"};
-        if (config_.default_acc <= 0 || config_.default_vel <= 0 || config_.blend_radius < 0)
-            return {1, "acc/vel must be positive and blend radius nonnegative"};
-        for (const auto& wp : waypoints)
-        {
-            if (wp.vel_level > 5 || wp.acc_level > 5 || wp.blend_level > 5 || wp.duration_level)
-                return {1, "invalid level or unsupported duration level"};
-            if (wp.has_motion_params
-                && (!std::isfinite(wp.vel) || !std::isfinite(wp.acc) || !std::isfinite(wp.blend) || wp.vel <= 0
-                    || wp.acc <= 0 || wp.blend < 0))
-                return {1, "invalid per-waypoint motion parameters"};
-            if (wp.space == LocMotionSpace::JOINT
-                && (!std::holds_alternative<std::vector<double>>(wp.target)
-                    || std::get<std::vector<double>>(wp.target).size() != 6))
-                return {1, "joint waypoint requires six joint values"};
-            if (wp.space == LocMotionSpace::CARTESIAN && !std::holds_alternative<LocPose>(wp.target))
-                return {1, "cartesian waypoint requires pose"};
-        }
-        if (config_.robot_ip.empty())
-            return {1, "robot IP required"};
-
-        if (!session_ || !session_->rpc || !session_->rpc->hasConnected())
-            throw std::runtime_error("RPC session is not initialized; call SetSpeedFraction first");
-        auto state = session_->state;
-        auto rtde = session_->rtde;
-        if (!rtde)
-        {
-            state = std::make_shared<RtdeState>();
-            rtde = std::make_shared<arcs::aubo_sdk::RtdeClient>();
-            if (rtde->connect(config_.robot_ip, config_.rtde_port) != 0)
-                throw std::runtime_error("RTDE connect failed");
-            if (rtde->login(config_.user_name, config_.password) != 0)
-                throw std::runtime_error("RTDE login failed");
-            auto subscribe = [&](const std::vector<std::string>& names,
-                                 int frequency,
-                                 int channel,
-                                 std::function<void(arcs::aubo_sdk::InputParser&)> callback) {
-                if (rtde->setTopic(false, names, frequency, channel) != channel
-                    || rtde->subscribe(channel, std::move(callback)) != 0)
-                    throw std::runtime_error("RTDE subscribe failed on channel " + std::to_string(channel));
-            };
-            subscribe({"R1_message"}, 10, 0, [state](arcs::aubo_sdk::InputParser& parser) {
-                for (const auto& msg : parser.popRobotMsgVector())
-                {
-                    std::string description = arcs::error_stack::errorCode2Str(msg.code);
-                    for (const auto& arg : msg.args)
-                    {
-                        auto pos = description.find("{}");
-                        if (pos != std::string::npos)
-                            description.replace(pos, 2, arg);
-                    }
-                    std::cerr << "[AUBO alarm] level=" << static_cast<int>(msg.level) << " source=" << msg.source
-                              << " code=" << msg.code << " message=" << description << "\n";
-                    LOG_WARN("AUBO message level=%d source=%s code=%d: %s",
-                             static_cast<int>(msg.level),
-                             msg.source.c_str(),
-                             msg.code,
-                             description.c_str());
-                    if (static_cast<int>(msg.level) <= 1)
-                        state->fault = true;
-                }
-            });
-            subscribe({"line_number"}, 20, 1, [state](arcs::aubo_sdk::InputParser& parser) {
-                const int line = parser.popInt32();
-                state->line_number = line;
-                if (!state->line_received.exchange(true))
-                    LOG_INFO("First RTDE line_number=%d", line);
-            });
-            subscribe({"R1_robot_mode", "R1_safety_mode", "runtime_state", "R1_target_speed_fraction"},
-                      10,
-                      10,
-                      [state](arcs::aubo_sdk::InputParser& parser) {
-                          const int mode = static_cast<int>(parser.popRobotModeType());
-                          const int safety = static_cast<int>(parser.popSafetyModeType());
-                          parser.popRuntimeState();
-                          parser.popDouble();
-                          const int previous = state->safety_mode.exchange(safety);
-                          state->robot_mode = mode;
-                          state->received = true;
-                          if (previous != safety)
-                          {
-                              std::cerr << "[AUBO status] robot_mode=" << mode << " safety_mode=" << safety << "\n";
-                              LOG_INFO("AUBO status robot_mode=%d safety_mode=%d", mode, safety);
-                          }
-                      });
-
-            session_->rtde = rtde;
-            session_->state = state;
-            LOG_INFO("RTDE session subscribed once for all trajectory groups");
-        }
-
-        auto& client = *session_->rpc;
-        if (!rtde->hasConnected())
-            throw std::runtime_error("RTDE session disconnected");
-        try
-        {
-            auto names = client.getRobotNames();
-            if (names.empty())
-                throw std::runtime_error("no robot available");
-            auto robot = client.getRobotInterface(names.front());
-            auto motion = robot->getMotionControl();
-            active_stop_ = [motion, robot]() -> Result {
-                // Same SDK stopJoint operation as locomotion's Aubo::StopMotion.
-                double stop_acc = 10.0;
-                const auto joint_max_acc = robot->getRobotConfig()->getJointMaxAccelerations();
-                if (!joint_max_acc.empty())
-                    stop_acc = joint_max_acc.front();
-                const int code = motion->stopJoint(stop_acc);
-                LOG_WARN("StopMotion requested, stopJoint acc=%g result=%d", stop_acc, code);
-                if (code != 0)
-                    return {1, "stopJoint failed: " + std::to_string(code)};
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                while (std::chrono::steady_clock::now() < deadline)
-                {
-                    if (motion->getExecId() == -1 && motion->getQueueSize() == 0 && robot->getRobotState()->isSteady())
-                    {
-                        LOG_WARN("StopMotion confirmed: queue empty and robot steady");
-                        return {};
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-                return {1, "StopMotion confirmation timed out"};
-            };
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            while (!state->received && std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (!state->received)
-                throw std::runtime_error("RTDE status timeout");
-            if (state->robot_mode != static_cast<int>(arcs::aubo_sdk::RobotModeType::Running))
-                throw std::runtime_error("robot must already be Running");
-            if (state->safety_mode != static_cast<int>(arcs::aubo_sdk::SafetyModeType::Normal))
-                throw std::runtime_error("robot safety mode is not Normal");
-            auto check_state = [&]() {
-                if (config_.stop_requested && *config_.stop_requested)
-                    throw std::runtime_error("interrupted by SIGINT");
-                if (!rtde->hasConnected())
-                    throw std::runtime_error("RTDE disconnected during motion");
-                if (state->fault)
-                    throw std::runtime_error("RTDE alarm during motion");
-                if (state->robot_mode != static_cast<int>(arcs::aubo_sdk::RobotModeType::Running)
-                    || state->safety_mode != static_cast<int>(arcs::aubo_sdk::SafetyModeType::Normal))
-                    throw std::runtime_error("robot or safety mode changed during motion");
-            };
-            // Field configuration: L1-L5 map to array indices 0-4.
-            const std::array<double, 5> line_vel = {0.1, 0.3, 0.5, 0.7, 1.0};
-            const std::array<double, 5> line_acc = {0.6, 1.0, 1.2, 1.5, 1.8};
-            const std::array<double, 5> line_blend = {0, 0.01, 0.025, 0.035, 0.05};
-            const std::array<double, 5> joint_vel = {0.1, 0.4, 0.8, 1.3, 1.8};
-            const std::array<double, 5> joint_acc = {0.6, 1.0, 1.2, 1.5, 2.0};
-            const std::array<double, 5> joint_blend = {0, 0.01, 0.025, 0.035, 0.05};
-            auto send = [&](const LocWaypoint& wp, bool blend_enabled) {
-                check_state();
-                const bool joint = wp.space == LocMotionSpace::JOINT;
-                const auto& velocities = joint ? joint_vel : line_vel;
-                const auto& accelerations = joint ? joint_acc : line_acc;
-                const auto& radii = joint ? joint_blend : line_blend;
-                const double velocity =
-                    wp.has_motion_params ? wp.vel : (wp.vel_level ? velocities[wp.vel_level - 1] : config_.default_vel);
-                const double acceleration =
-                    wp.has_motion_params ? wp.acc
-                                         : (wp.acc_level ? accelerations[wp.acc_level - 1] : config_.default_acc);
-                const double radius =
-                    blend_enabled
-                        ? (wp.has_motion_params ? wp.blend
-                                                : (wp.blend_level ? radii[wp.blend_level - 1] : config_.blend_radius))
-                        : 0.0;
-                int code;
-                if (joint)
-                    code = motion->moveJoint(
-                        std::get<std::vector<double>>(wp.target), acceleration, velocity, radius, 0.0);
-                else
-                {
-                    const auto& pose = std::get<LocPose>(wp.target).values;
-                    code = motion->moveLine(
-                        std::vector<double>(pose.begin(), pose.end()), acceleration, velocity, radius, 0.0);
-                }
-                if (code != 0 && code != 13)
-                    throw std::runtime_error("Aubo move failed: " + std::to_string(code));
-                LOG_INFO("Aubo %s command result=%d velocity=%g acceleration=%g radius=%g levels=L%u/L%u/L%u",
-                         joint ? "MoveJ" : "MoveL",
-                         code,
-                         velocity,
-                         acceleration,
-                         radius,
-                         wp.vel_level,
-                         wp.acc_level,
-                         wp.blend_level);
-                return code == 0;
-            };
-            auto wait_motion = [&](int target_line) {
-                const auto end =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.motion_timeout_ms);
-                bool started = false;
-                while (std::chrono::steady_clock::now() < end)
-                {
-                    check_state();
-                    const int exec_id = motion->getExecId();
-                    const int queue = motion->getQueueSize();
-                    started |= exec_id >= 0 || queue > 0;
-                    if (target_line >= 0)
-                    {
-                        if (state->line_number >= target_line && exec_id == -1 && queue == 0
-                            && robot->getRobotState()->isSteady())
-                        {
-                            LOG_INFO("Blend motion arrived at line=%d", target_line);
-                            return;
-                        }
-                    }
-                    else if (started && exec_id == -1 && queue == 0 && robot->getRobotState()->isSteady())
-                    {
-                        LOG_INFO("Sequential motion arrived");
-                        return;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-                throw std::runtime_error("motion timeout");
-            };
-            try
+        if (rtde->connect(config_.robot_ip, config_.rtde_port) != 0)
+            throw std::runtime_error("RTDE connect failed");
+        if (rtde->login(config_.user_name, config_.password) != 0)
+            throw std::runtime_error("RTDE login failed");
+        auto subscribe = [&](const std::vector<std::string>& names,
+                             int frequency,
+                             int channel,
+                             std::function<void(arcs::aubo_sdk::InputParser&)> callback) {
+            if (rtde->setTopic(false, names, frequency, channel) != channel
+                || rtde->subscribe(channel, std::move(callback)) != 0)
+                throw std::runtime_error("RTDE subscribe failed on channel " + std::to_string(channel));
+        };
+        subscribe({"R1_message"}, 10, 0, [state](arcs::aubo_sdk::InputParser& parser) {
+            for (const auto& msg : parser.popRobotMsgVector())
             {
-                if (config_.mode == AuboPluginConfig::TrajectoryMode::Sequential || waypoints.size() < 2)
+                std::string description = arcs::error_stack::errorCode2Str(msg.code);
+                for (const auto& arg : msg.args)
                 {
-                    LOG_INFO("MoveX sequential, waypoints=%zu", waypoints.size());
-                    for (const auto& wp : waypoints)
-                    {
-                        check_state();
-                        if (send(wp, true))
-                            wait_motion(-1);
-                    }
+                    auto pos = description.find("{}");
+                    if (pos != std::string::npos)
+                        description.replace(pos, 2, arg);
                 }
-                else
-                {
-                    LOG_INFO("MoveX blend, waypoints=%zu", waypoints.size());
-                    const auto line_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                    while (!state->line_received && std::chrono::steady_clock::now() < line_deadline)
-                    {
-                        check_state();
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                    }
-                    auto runtime = client.getRuntimeMachine();
-                    for (size_t offset = 0; offset < waypoints.size(); offset += 9)
-                    {
-                        check_state();
-                        const size_t end = std::min(offset + 9, waypoints.size());
-                        if (!state->line_received)
-                            LOG_WARN("RTDE line_number has not arrived; using initial line 0 as locomotion does");
-                        if (runtime->start() != 0)
-                            throw std::runtime_error("runtime start failed");
-                        const int task = runtime->newTask();
-                        if (task < 0)
-                            throw std::runtime_error("runtime newTask failed");
-                        try
-                        {
-                            int line = state->line_number;
-                            bool any = false;
-                            for (size_t i = offset; i < end; ++i)
-                            {
-                                check_state();
-                                const int next_line = line + 1;
-                                if (runtime->setLabel(next_line, "waypoint " + std::to_string(i + 1)) != 0)
-                                    throw std::runtime_error("runtime setLabel failed");
-                                if (send(waypoints[i], true))
-                                {
-                                    line = next_line;
-                                    any = true;
-                                }
-                            }
-                            if (any)
-                                wait_motion(line);
-                            LOG_INFO("Blend batch completed, start=%zu end=%zu", offset + 1, end);
-                            runtime->stop();
-                            const auto stopped_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                            while (runtime->getStatus() != arcs::aubo_sdk::RuntimeState::Stopped
-                                   && std::chrono::steady_clock::now() < stopped_by)
-                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                            if (runtime->getStatus() != arcs::aubo_sdk::RuntimeState::Stopped)
-                                throw std::runtime_error("runtime stop timeout");
-                            runtime->deleteTask(task);
-                        }
-                        catch (...)
-                        {
-                            runtime->stop();
-                            runtime->deleteTask(task);
-                            throw;
-                        }
-                    }
-                }
+                std::cerr << "[AUBO alarm] level=" << static_cast<int>(msg.level) << " source=" << msg.source
+                          << " code=" << msg.code << " message=" << description << "\n";
+                LOG_WARN("AUBO message level=%d source=%s code=%d: %s",
+                         static_cast<int>(msg.level),
+                         msg.source.c_str(),
+                         msg.code,
+                         description.c_str());
+                if (static_cast<int>(msg.level) <= 1)
+                    state->fault = true;
             }
-            catch (...)
-            {
-                auto stopped = StopMotion();
-                if (!stopped.IsSuccess())
-                    throw std::runtime_error("StopMotion failed: " + stopped.message);
-                throw;
-            }
-            active_stop_ = {};
-        }
-        catch (...)
-        {
-            active_stop_ = {};
-            throw;
-        }
-        return {};
-    }
-    catch (const std::exception& error)
-    {
-        LOG_ERROR("MoveX failed: %s", error.what());
-        return {1, error.what()};
+        });
+        subscribe({"line_number"}, 20, 1, [state](arcs::aubo_sdk::InputParser& parser) {
+            const int line = parser.popInt32();
+            state->line_number = line;
+            if (!state->line_received.exchange(true))
+                LOG_INFO("First RTDE line_number=%d", line);
+        });
+        subscribe({"R1_robot_mode", "R1_safety_mode", "runtime_state", "R1_target_speed_fraction"},
+                  10,
+                  10,
+                  [state](arcs::aubo_sdk::InputParser& parser) {
+                      const int mode = static_cast<int>(parser.popRobotModeType());
+                      const int safety = static_cast<int>(parser.popSafetyModeType());
+                      parser.popRuntimeState();
+                      parser.popDouble();
+                      const int previous = state->safety_mode.exchange(safety);
+                      state->robot_mode = mode;
+                      state->received = true;
+                      if (previous != safety)
+                      {
+                          std::cerr << "[AUBO status] robot_mode=" << mode << " safety_mode=" << safety << "\n";
+                          LOG_INFO("AUBO status robot_mode=%d safety_mode=%d", mode, safety);
+                      }
+                  });
+
+        session_->rtde = rtde;
+        session_->state = state;
+        LOG_INFO("RTDE session subscribed once for all trajectory groups");
     }
     catch (...)
     {
-        return {1, "unknown Aubo error"};
+        rtde->logout();
+        rtde->disconnect();
+        throw;
     }
 }
+
 } // namespace openmind::locomotion
