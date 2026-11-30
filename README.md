@@ -4,24 +4,25 @@
 
 `aubo_replay` 是独立的 C++ `main` 程序，仅链接本仓库自带的 Aubo SDK，不依赖 locomotion 或 OpenMindOS。`include/aubo_plugin.h` 和 `src/aubo_plugin.cpp` 移植了回放所需的 `LocWaypoint::MakeJoint/MakeCartesian` 与 `AuboPlugin::MoveX` 接口；回放程序只通过 `MoveX` 下发轨迹。CSV 中 `type=1` 使用位姿执行 `moveLine`，`type=2` 使用六轴关节角执行 `moveJoint`。位姿单位为米/弧度，关节角单位为弧度。
 
-这是面向 CSV 回放的独立接口子集，并非 locomotion 原插件的完整移植：它没有 `ServerBase` 参数系统和现场的等级参数映射。CSV 中 `execution_index/execution_total` 定义一次下发的完整轨迹组，例如 `1/2, 2/2` 和 `1/4, 2/4, 3/4, 4/4` 是两组；程序分别调用一次 `MoveX`，不会混合相邻组。默认对多点组使用混合轨迹，单点组逐点执行；`--mode sequential` 则对所有组逐点执行。混合组最多 9 点，超出会报错。RTDE 订阅 `R1_message`、`line_number` 和机器人/安全/运行状态；控制器消息与安全状态变化会打印到标准错误输出，故障或安全状态异常会中止回放。非零等级参数会返回错误。
+这是面向 CSV 回放的独立接口子集，并非 locomotion 原插件的完整移植：它没有 `ServerBase` 参数系统。CSV 中 `execution_index/execution_total` 定义一次下发的完整轨迹组，例如 `1/2, 2/2` 和 `1/4, 2/4, 3/4, 4/4` 是两组；程序分别调用一次 `MoveX`，不会混合相邻组。`vel_ratio`、`acc_ratio`、`blend_ratio` 三列由现场 `bt_debug.log` 对应的 `MoveX` 指令提取，格式为 `L1` 至 `L5`。CSV 每个路点还包含数值列 `vel`、`acc`、`blend`，它们由对应的等级和原始现场配置换算得到；`type=1` 使用 `line_vel_list`、`line_acc_list`、`line_blend_radius_list`，`type=2` 使用对应的 `joint_*` 数组。真机下发直接使用每行绑定的数值。默认对多点组使用混合轨迹，单点组逐点执行；`--mode sequential` 则对所有组逐点执行。混合组最多 9 点，超出会报错。RTDE 订阅 `R1_message`、`line_number` 和机器人/安全/运行状态；控制器消息与安全状态变化会打印到标准错误输出，故障或安全状态异常会中止回放。
 
 ```bash
 cmake -S . -B build
 cmake --build build -j2
-./build/aubo_replay                         # 读取默认现场 CSV，立即打印所有路点
-./build/aubo_replay --realtime              # 按 elapsed_ms 时间戳模拟回放
-./build/aubo_replay --csv /path/to/waypoints.csv
-./build/aubo_replay --mode sequential         # 选择逐点模式；默认 blend
+./build/aubo_replay --csv=config/waypoints.csv --speed-fraction=0.2
+./build/aubo_replay --mode=sequential --csv=config/waypoints.csv
+./build/aubo_replay --csv=config/waypoints.csv --loop=30
 ```
 
-默认 CSV 路径为 `/home/li/ai_ws/yourdfpy/waypoints.csv`。离线模式不连接机械臂。只有显式使用 `--execute --ip <机器人地址>` 才会下发运动指令；机械臂需由现场操作员提前置于 Running 状态。例如：
+程序启动后直接连接并执行机械臂轨迹，默认 CSV 为 `config/waypoints.csv`，默认 IP 为 `192.168.192.10`、用户为 `aubo`、密码为 `123456`；可通过 `--csv`、`--ip`、`--user`、`--password` 覆盖。CSV 不需要 `elapsed_ms` 列；旧文件含此列时会忽略其值。执行顺序由 CSV 行序和 `execution_index/execution_total` 分组决定。
 
-```bash
-./build/aubo_replay --execute --ip 192.168.1.10 --mode blend --blend-radius 0.01 --acc 0.2 --vel 0.2
-```
+`--loop=N` 将整份 CSV 重复执行 N 次（默认 1 次，支持 1 至 1000000）。每轮从第一组重新开始；任一组失败或收到 `Ctrl+C` 即停止后续循环。整体速度比例只在开始时设置并读回一次。
 
-如果控制器需要登录凭据，可添加 `--user NAME --password PASSWORD`。真机模式按 CSV 组顺序执行，混合模式等待每组完成，逐点模式等待每点完成；它不强制复现日志中各组的间隔时间。执行前应在现场确认工作空间、工装、障碍物和速度参数。`--realtime` 仅影响离线模拟。
+RPC 在启动时连接并登录一次，RTDE 在首次运动前连接并订阅一次；所有分组和循环复用同一会话，程序结束时统一登出并断开。
+
+整体速度比例从 `config/speed_fraction.conf` 读取，默认 `0.2`，范围为 `0` 至 `1`。可用 `--speed-fraction VALUE` 覆盖，或用 `--speed-config PATH` 指定其他配置文件。程序先校验 CSV，再参照 locomotion 流程检查安全状态、上电并启动至 Running；随后调用 `setSpeedFraction` 和 `getSpeedFraction` 读回。两者误差超过 `0.001` 或两秒内未确认时会报错退出。混合模式等待每组完成；`--mode sequential` 等待每个点完成。
+
+运行中按 `Ctrl+C` 会请求停止。程序在运动循环中检测 `SIGINT`，调用移植的 `AuboPlugin::StopMotion`，按原 locomotion 的做法使用机器人关节最大加速度执行 `stopJoint`，并在轨迹队列清空且机械臂稳定后退出。若停止指令或确认失败，错误会写入日志并返回非零状态。
 
 回放日志由 `src/log.c`/`src/log.h` 写入当前工作目录的 `logs/aubo_replay/`，包括组进度、路点、运动命令、RTDE 状态与告警、执行错误。可设置 `AUBO_REPLAY_LOG_DIR=/path/to/logs` 改变目录；日志目录无法创建时程序会报错并退出。
 
@@ -101,6 +102,9 @@ install/
 # 设置环境变量
 export LD_LIBRARY_PATH=/home/vecow/workspaces/install/lib:$LD_LIBRARY_PATH
 
+export LD_LIBRARY_PATH=/home/vecow/workspace/lyl/install/lib:$LD_LIBRARY_PATH
+
+
 # 使用自定义位姿（坐标系变换）
 ./aubo_math -b 0.2,0.5,0.1,1.57,0,0 -c 0.4,1.0,0.7,3.14,0,0
 
@@ -109,6 +113,8 @@ export LD_LIBRARY_PATH=/home/vecow/workspaces/install/lib:$LD_LIBRARY_PATH
 ```
 
 ## aubo_math 接口说明
+
+不带参数运行 `./aubo_math` 时，仅查询并打印当前关节角 `joint positions` 和 TCP 笛卡尔位姿 `tcp pose`；指定变换参数或 YAML 文件时执行对应计算。
 
 ### 命令行参数
 

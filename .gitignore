@@ -1,0 +1,8 @@
+**/build/
+**/.vscode/
+**/log/
+**/logs/
+**/install/
+**/aubo_sdk/
+**/.clice/
+*:Zone.Identifier
