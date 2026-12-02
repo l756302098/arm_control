@@ -73,7 +73,7 @@ std::vector<WaypointGroup> LoadWaypointGroups(const std::string& path)
 
     constexpr const char* prefix =
         "execution_index,execution_total,type,x,y,z,rx,ry,rz,joint_1,joint_2,joint_3,joint_4,joint_5,joint_6,";
-    constexpr const char* suffix = "vel_ratio,acc_ratio,blend_ratio,vel,acc,blend";
+    constexpr const char* suffix = "vel_ratio,acc_ratio,blend_ratio";
     const bool has_elapsed = line == std::string(prefix) + "elapsed_ms," + suffix;
     if (!has_elapsed && line != std::string(prefix) + suffix)
         throw std::runtime_error("unexpected CSV header");
@@ -86,7 +86,7 @@ std::vector<WaypointGroup> LoadWaypointGroups(const std::string& path)
         if (line.empty())
             continue;
         const auto fields = split(line);
-        if (fields.size() != (has_elapsed ? 22u : 21u))
+        if (fields.size() != (has_elapsed ? 19u : 18u))
             throw std::runtime_error("CSV line " + std::to_string(line_no) + ": wrong field count");
         const int index = positiveInteger(fields[0], line_no, "execution_index");
         const int total = positiveInteger(fields[1], line_no, "execution_total");
@@ -131,12 +131,6 @@ std::vector<WaypointGroup> LoadWaypointGroups(const std::string& path)
         waypoint.vel_level = vel_level;
         waypoint.acc_level = acc_level;
         waypoint.blend_level = blend_level;
-        waypoint.vel = number(fields[ratio + 3], line_no, "vel");
-        waypoint.acc = number(fields[ratio + 4], line_no, "acc");
-        waypoint.blend = number(fields[ratio + 5], line_no, "blend");
-        if (waypoint.vel <= 0 || waypoint.acc <= 0 || waypoint.blend < 0)
-            throw std::runtime_error("CSV line " + std::to_string(line_no) + ": invalid motion parameters");
-        waypoint.has_motion_params = true;
         groups.back().push_back(std::move(waypoint));
     }
     if (groups.empty())

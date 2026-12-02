@@ -1,6 +1,9 @@
 #include "replay_config.h"
 
 #include <cmath>
+#include <array>
+#include <sstream>
+#include <unordered_map>
 #include <fstream>
 #include <stdexcept>
 
@@ -24,38 +27,77 @@ double parseNumber(const std::string& text, const std::string& name)
     }
 }
 
-double loadSpeedFraction(const std::string& path)
+std::string trim(std::string value)
+{
+    const auto first = value.find_first_not_of(" \t\r");
+    if (first == std::string::npos)
+        return {};
+    const auto last = value.find_last_not_of(" \t\r");
+    return value.substr(first, last - first + 1);
+}
+
+double loadMotionConfig(const std::string& path, AuboPluginConfig& config)
 {
     std::ifstream file(path);
     if (!file)
-        throw std::runtime_error("cannot open speed configuration: " + path);
+        throw std::runtime_error("cannot open motion configuration: " + path);
+    const std::unordered_map<std::string, std::array<double, 5>*> lists = {
+        {"line_vel_list", &config.line_vel_list},
+        {"line_acc_list", &config.line_acc_list},
+        {"line_blend_radius_list", &config.line_blend_radius_list},
+        {"line_duration_list", &config.line_duration_list},
+        {"joint_vel_list", &config.joint_vel_list},
+        {"joint_acc_list", &config.joint_acc_list},
+        {"joint_blend_radius_list", &config.joint_blend_radius_list},
+        {"joint_duration_list", &config.joint_duration_list},
+    };
+    std::unordered_map<std::string, bool> seen;
+    bool speed_seen = false;
+    double speed_fraction = 0.0;
     std::string line;
-    bool found = false;
-    double value = 0.0;
     for (size_t line_no = 1; std::getline(file, line); ++line_no)
     {
-        const auto first = line.find_first_not_of(" \t\r");
-        if (first == std::string::npos || line[first] == '#')
+        line = trim(line.substr(0, line.find('#')));
+        if (line.empty())
             continue;
-        const auto equal = line.find('=', first);
+        const auto equal = line.find('=');
         if (equal == std::string::npos)
-            throw std::runtime_error("invalid speed configuration line " + std::to_string(line_no));
-        auto key = line.substr(first, equal - first);
-        key.erase(key.find_last_not_of(" \t") + 1);
-        if (key != "speed_fraction" || found)
-            throw std::runtime_error("unexpected or duplicate speed configuration key");
-        auto number = line.substr(equal + 1);
-        const auto start = number.find_first_not_of(" \t");
-        if (start == std::string::npos)
-            throw std::runtime_error("empty speed fraction");
-        number = number.substr(start);
-        number.erase(number.find_last_not_of(" \t\r") + 1);
-        value = parseNumber(number, "speed_fraction");
-        found = true;
+            throw std::runtime_error("invalid motion configuration line " + std::to_string(line_no));
+        const auto key = trim(line.substr(0, equal));
+        if (key == "speed_fraction")
+        {
+            if (speed_seen)
+                throw std::runtime_error("duplicate speed_fraction in " + path);
+            speed_fraction = parseNumber(trim(line.substr(equal + 1)), key);
+            if (speed_fraction < 0 || speed_fraction > 1)
+                throw std::runtime_error("speed fraction must be between 0 and 1");
+            speed_seen = true;
+            continue;
+        }
+        const auto found = lists.find(key);
+        if (found == lists.end() || seen[key])
+            throw std::runtime_error("unexpected or duplicate motion configuration key: " + key);
+        seen[key] = true;
+        std::istringstream values(line.substr(equal + 1));
+        std::string value;
+        for (size_t index = 0; index < 5; ++index)
+        {
+            if (!std::getline(values, value, ','))
+                throw std::runtime_error("motion configuration requires five values: " + key);
+            value = trim(value);
+            const double number = parseNumber(value, key);
+            if (number < 0 || ((key.find("vel_list") != std::string::npos || key.find("acc_list") != std::string::npos) && number == 0))
+                throw std::runtime_error("invalid motion configuration value: " + key);
+            (*found->second)[index] = number;
+        }
+        if (std::getline(values, value, ','))
+            throw std::runtime_error("motion configuration has too many values: " + key);
     }
-    if (!found)
+    if (seen.size() != lists.size())
+        throw std::runtime_error("motion configuration missing level list in " + path);
+    if (!speed_seen)
         throw std::runtime_error("speed_fraction missing from " + path);
-    return value;
+    return speed_fraction;
 }
 
 } // namespace
@@ -64,7 +106,7 @@ std::string ReplayUsage()
 {
     return "Usage: aubo_replay [--csv PATH] [--mode blend|sequential] "
            "[--ip ADDRESS --user NAME --password PASSWORD] "
-           "[--speed-config PATH --speed-fraction 0..1] "
+           "[--motion-config PATH --speed-fraction 0..1] "
            "[--acc VALUE --vel VALUE --blend-radius VALUE] [--loop COUNT]";
 }
 
@@ -72,7 +114,7 @@ ReplayOptions ParseReplayOptions(int argc, char** argv)
 {
     ReplayOptions options;
     bool speed_override = false;
-    bool speed_config_explicit = false;
+    bool motion_config_explicit = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -96,10 +138,10 @@ ReplayOptions ParseReplayOptions(int argc, char** argv)
         }
         if (name == "--csv")
             options.csv_path = value();
-        else if (name == "--speed-config")
+        else if (name == "--motion-config")
         {
-            options.speed_config_path = value();
-            speed_config_explicit = true;
+            options.motion_config_path = value();
+            motion_config_explicit = true;
         }
         else if (name == "--speed-fraction")
         {
@@ -148,17 +190,16 @@ ReplayOptions ParseReplayOptions(int argc, char** argv)
         else
             throw std::runtime_error("unknown or incomplete option: " + arg);
     }
-    if (!speed_override)
+    if (!motion_config_explicit && !std::ifstream(options.motion_config_path))
     {
-        if (!speed_config_explicit && !std::ifstream(options.speed_config_path))
-        {
-            const std::string executable = argv[0];
-            const auto slash = executable.find_last_of('/');
-            if (slash != std::string::npos)
-                options.speed_config_path = executable.substr(0, slash) + "/../config/speed_fraction.conf";
-        }
-        options.speed_fraction = loadSpeedFraction(options.speed_config_path);
+        const std::string executable = argv[0];
+        const auto slash = executable.find_last_of('/');
+        if (slash != std::string::npos)
+            options.motion_config_path = executable.substr(0, slash) + "/../config/motion.conf";
     }
+    const double configured_speed = loadMotionConfig(options.motion_config_path, options.robot);
+    if (!speed_override)
+        options.speed_fraction = configured_speed;
     if (options.speed_fraction < 0 || options.speed_fraction > 1)
         throw std::runtime_error("speed fraction must be between 0 and 1");
     if (options.robot.default_acc <= 0 || options.robot.default_vel <= 0 || options.robot.blend_radius < 0)

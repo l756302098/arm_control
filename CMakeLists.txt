@@ -4,23 +4,17 @@ set(CMAKE_CXX_STANDARD 17)
 
 include(aubo_sdk/lib/cmake/aubo_sdk/aubo_sdkConfig.cmake)
 
-find_package(Eigen3 REQUIRED)
-
 # aubo_sdk::aubo_sdk
 set(AUBO_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aubo_sdk")
 
 # custom dep libraries
 set(COMMON_LIBS
-    Eigen3::Eigen
     ${AUBO_SDK_DIR}/lib/libaubo_sdk.so
 )
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include
     ${AUBO_SDK_DIR}/include
 )
-
-add_executable(aubo_math src/aubo_math.cpp)
-target_link_libraries(aubo_math ${COMMON_LIBS})
 
 add_executable(aubo_replay
     src/aubo_replay.cpp
@@ -44,6 +38,7 @@ if(BUILD_TESTING)
     target_link_libraries(replay_input_test pthread)
     add_test(NAME replay_input COMMAND replay_input_test
         ${CMAKE_CURRENT_SOURCE_DIR}/config/waypoints-is25.csv)
+    set_tests_properties(replay_input PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
 # Install configuration
@@ -53,7 +48,7 @@ if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
 endif()
 
 # Install executable
-install(TARGETS aubo_math aubo_replay
+install(TARGETS aubo_replay
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib

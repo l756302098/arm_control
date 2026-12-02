@@ -1,6 +1,20 @@
 # Aubo 回放程序安装包说明
 
-本目录包含 `bin/aubo_replay`、`lib/` 和 `config/`。程序会连接机械臂并执行 CSV 轨迹，请在确认现场设备和轨迹文件后启动。`aubo_math` 用于查看当前关节角和 TCP 位姿。
+本目录包含 `bin/aubo_replay`、`lib/` 和 `config/`。程序会连接机械臂并执行 CSV 轨迹，请在确认现场设备和轨迹文件后启动。
+
+## 从源码编译和安装
+
+需要 CMake 3.16 或更新版本、支持 C++17 的编译器，以及仓库自带的 `aubo_sdk/` 目录。在项目根目录执行：
+
+```bash
+cmake -S . -B build
+cmake --build build -j2
+ctest --test-dir build --output-on-failure
+./build/aubo_replay --help
+cmake --install build
+```
+
+默认安装到 `build/install/`，其中包含 `bin/aubo_replay`、`lib/` 和 `config/`。如需指定安装目录，在配置时使用 `cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/目标路径`。以上测试和 `--help` 命令不连接机械臂。
 
 ## 解压与运行环境
 
@@ -17,8 +31,8 @@ export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ## 配置文件
 
-- `config/waypoints-is25.csv`：默认轨迹。`execution_index` 和 `execution_total` 定义一次 `MoveX` 下发的点组，例如 `1/2, 2/2`。`type=1` 为笛卡尔直线运动，`type=2` 为六轴关节运动；位置单位为米，角度单位为弧度。每行的 `vel`、`acc`、`blend` 是该点实际使用的数值，`L1` 至 `L5` 等级列用于记录现场配置。旧 CSV 中的 `elapsed_ms` 列可保留，但回放不使用该值。
-- `config/speed_fraction.conf`：整体速率，格式为 `speed_fraction=0.2`，允许 `0` 至 `1`。程序启动后设置速率并读回确认，确认成功才执行轨迹。命令行 `--speed-fraction` 优先于此文件。
+- `config/waypoints-is25.csv`：默认轨迹。`execution_index` 和 `execution_total` 定义一次 `MoveX` 下发的点组，例如 `1/2, 2/2`。`type=1` 为笛卡尔直线运动，`type=2` 为六轴关节运动；位置单位为米，角度单位为弧度。每行的 `L1` 至 `L5` 等级列决定速度、加速度和过渡半径，实际数值从 `config/motion.conf` 读取。旧 CSV 中的 `elapsed_ms` 列可保留，但回放不使用该值。
+- `config/motion.conf`：整体速率及 L1 至 L5 运动等级表；`speed_fraction=0.2` 允许 `0` 至 `1`。程序启动后设置速率并读回确认，确认成功才执行轨迹。命令行 `--speed-fraction` 优先于此文件。
 
 建议先备份原始 CSV，再替换配置。CSV 表头和列顺序须与随包示例一致；不完整点组、无效数值和混合模式下超过 9 点的点组会在连接机械臂前被拒绝。
 
@@ -38,12 +52,12 @@ export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 | `--mode=blend\|sequential` | 混合轨迹或逐点执行，默认 `blend`。 |
 | `--loop=N` | 整份 CSV 重复次数，范围 1 至 1000000，默认 1。 |
 | `--speed-fraction=VALUE` | 覆盖整体速率，范围 0 至 1。 |
-| `--speed-config=PATH` | 指定整体速率配置文件。 |
+| `--motion-config=PATH` | 指定整体速率及运动等级配置文件，默认 `config/motion.conf`。 |
 | `--ip=ADDRESS`、`--user=NAME`、`--password=VALUE` | 覆盖连接信息。 |
 | `--acc=VALUE`、`--vel=VALUE`、`--blend-radius=VALUE` | 路点未提供运动参数时使用的后备值。 |
 | `--help` | 显示参数概要。 |
 
-参数也支持空格写法，例如 `--csv config/waypoints-is25.csv`。`--speed-fraction` 覆盖 `--speed-config` 中的数值。
+参数也支持空格写法，例如 `--csv config/waypoints-is25.csv`。`--speed-fraction` 覆盖 `--motion-config` 中的数值。
 
 ## 日志
 

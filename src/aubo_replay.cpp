@@ -38,16 +38,13 @@ void logGroup(const openmind::locomotion::WaypointGroup& group, size_t group_num
     for (size_t i = 0; i < group.size(); ++i)
     {
         const auto& point = group[i];
-        LOG_INFO("Waypoint %zu/%zu type=%s vel=L%u(%g) acc=L%u(%g) blend=L%u(%g)",
+        LOG_INFO("Waypoint %zu/%zu type=%s vel=L%u acc=L%u blend=L%u",
                  i + 1,
                  group.size(),
                  point.space == openmind::locomotion::LocMotionSpace::JOINT ? "joint" : "line",
                  point.vel_level,
-                 point.vel,
                  point.acc_level,
-                 point.acc,
-                 point.blend_level,
-                 point.blend);
+                 point.blend_level);
     }
 }
 } // namespace

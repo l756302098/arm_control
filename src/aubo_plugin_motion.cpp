@@ -12,38 +12,47 @@ namespace openmind::locomotion
 {
 namespace
 {
-struct MotionParameters
+struct UniversalWaypoint
 {
+    LocMotionSpace space;
+    std::vector<double> target;
     double velocity;
     double acceleration;
     double radius;
+    double duration;
 };
 
-// L1-L5 use the field robot's configured arrays; CSV numeric values take priority.
-MotionParameters resolveParameters(const LocWaypoint& waypoint, const AuboPluginConfig& config, bool blend_enabled)
+// Match locomotion's Level2Value: level zero falls back to the default.
+double level2Value(uint16_t level, const std::array<double, 5>& values, double fallback)
 {
-    constexpr std::array<double, 5> line_vel = {0.1, 0.3, 0.5, 0.7, 1.0};
-    constexpr std::array<double, 5> line_acc = {0.6, 1.0, 1.2, 1.5, 1.8};
-    constexpr std::array<double, 5> line_blend = {0, 0.01, 0.025, 0.035, 0.05};
-    constexpr std::array<double, 5> joint_vel = {0.1, 0.4, 0.8, 1.3, 1.8};
-    constexpr std::array<double, 5> joint_acc = {0.6, 1.0, 1.2, 1.5, 2.0};
-    constexpr std::array<double, 5> joint_blend = {0, 0.01, 0.025, 0.035, 0.05};
-    const bool joint = waypoint.space == LocMotionSpace::JOINT;
-    const auto& velocities = joint ? joint_vel : line_vel;
-    const auto& accelerations = joint ? joint_acc : line_acc;
-    const auto& radii = joint ? joint_blend : line_blend;
-    const double velocity = waypoint.has_motion_params
-                                ? waypoint.vel
-                                : (waypoint.vel_level ? velocities[waypoint.vel_level - 1] : config.default_vel);
-    const double acceleration = waypoint.has_motion_params
-                                    ? waypoint.acc
-                                    : (waypoint.acc_level ? accelerations[waypoint.acc_level - 1] : config.default_acc);
-    const double radius = blend_enabled
-                              ? (waypoint.has_motion_params
-                                     ? waypoint.blend
-                                     : (waypoint.blend_level ? radii[waypoint.blend_level - 1] : config.blend_radius))
-                              : 0.0;
-    return {velocity, acceleration, radius};
+    return level == 0 ? fallback : values[level - 1];
+}
+
+std::vector<UniversalWaypoint> convertWaypointsToUniversal(const std::vector<LocWaypoint>& waypoints,
+                                                            const AuboPluginConfig& config)
+{
+    std::vector<UniversalWaypoint> converted;
+    converted.reserve(waypoints.size());
+    for (const auto& wp : waypoints)
+    {
+        const bool joint = wp.space == LocMotionSpace::JOINT;
+        const auto& velocities = joint ? config.joint_vel_list : config.line_vel_list;
+        const auto& accelerations = joint ? config.joint_acc_list : config.line_acc_list;
+        const auto& radii = joint ? config.joint_blend_radius_list : config.line_blend_radius_list;
+        const auto& durations = joint ? config.joint_duration_list : config.line_duration_list;
+        const auto target = joint ? std::get<std::vector<double>>(wp.target)
+                                  : std::vector<double>(std::get<LocPose>(wp.target).values.begin(),
+                                                        std::get<LocPose>(wp.target).values.end());
+        const double velocity = level2Value(wp.vel_level, velocities, config.default_vel);
+        const double acceleration = level2Value(wp.acc_level, accelerations, config.default_acc);
+        const double radius = level2Value(wp.blend_level, radii, config.blend_radius);
+        const double duration = level2Value(wp.duration_level, durations, config.default_duration);
+        if (!std::isfinite(velocity) || !std::isfinite(acceleration) || !std::isfinite(radius)
+            || !std::isfinite(duration) || velocity <= 0 || acceleration <= 0 || radius < 0 || duration < 0)
+            throw std::runtime_error("invalid resolved waypoint motion parameters");
+        converted.push_back({wp.space, target, velocity, acceleration, radius, duration});
+    }
+    return converted;
 }
 
 void validateWaypoints(const std::vector<LocWaypoint>& waypoints, const AuboPluginConfig& config)
@@ -54,12 +63,8 @@ void validateWaypoints(const std::vector<LocWaypoint>& waypoints, const AuboPlug
         throw std::runtime_error("acc/vel must be positive and blend radius nonnegative");
     for (const auto& wp : waypoints)
     {
-        if (wp.vel_level > 5 || wp.acc_level > 5 || wp.blend_level > 5 || wp.duration_level)
-            throw std::runtime_error("invalid level or unsupported duration level");
-        if (wp.has_motion_params
-            && (!std::isfinite(wp.vel) || !std::isfinite(wp.acc) || !std::isfinite(wp.blend) || wp.vel <= 0
-                || wp.acc <= 0 || wp.blend < 0))
-            throw std::runtime_error("invalid per-waypoint motion parameters");
+        if (wp.vel_level > 5 || wp.acc_level > 5 || wp.blend_level > 5 || wp.duration_level > 5)
+            throw std::runtime_error("invalid waypoint level");
         if (wp.space == LocMotionSpace::JOINT
             && (!std::holds_alternative<std::vector<double>>(wp.target)
                 || std::get<std::vector<double>>(wp.target).size() != 6))
@@ -97,6 +102,7 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
     {
         validateWaypoints(waypoints, config_);
 
+        const auto universal_waypoints = convertWaypointsToUniversal(waypoints, config_);
         ensureRtde();
         auto& client = *session_->rpc;
         auto state = session_->state;
@@ -156,16 +162,12 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                     || state->safety_mode != static_cast<int>(arcs::aubo_sdk::SafetyModeType::Normal))
                     throw std::runtime_error("robot or safety mode changed during motion");
             };
-            auto send = [&](const LocWaypoint& wp, size_t point_index, bool blend_enabled) {
+            auto send = [&](const UniversalWaypoint& wp, size_t point_index) {
                 check_state();
                 const bool joint = wp.space == LocMotionSpace::JOINT;
-                const auto params = resolveParameters(wp, config_, blend_enabled);
-                const auto target = joint ? std::get<std::vector<double>>(wp.target)
-                                          : std::vector<double>(std::get<LocPose>(wp.target).values.begin(),
-                                                                std::get<LocPose>(wp.target).values.end());
+                const auto& target = wp.target;
                 LOG_INFO("SDK call point=%zu/%zu method=%s target=[%.9f, %.9f, %.9f, %.9f, %.9f, %.9f] "
-                         "acceleration=%.9f velocity=%.9f blend_radius=%.9f duration=0 "
-                         "levels=L%u/L%u/L%u",
+                         "acceleration=%.9f velocity=%.9f blend_radius=%.9f duration=%.9f",
                          point_index,
                          waypoints.size(),
                          joint ? "moveJoint" : "moveLine",
@@ -175,17 +177,15 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                          target[3],
                          target[4],
                          target[5],
-                         params.acceleration,
-                         params.velocity,
-                         params.radius,
-                         wp.vel_level,
-                         wp.acc_level,
-                         wp.blend_level);
+                         wp.acceleration,
+                         wp.velocity,
+                         wp.radius,
+                         wp.duration);
                 int code;
                 if (joint)
-                    code = motion->moveJoint(target, params.acceleration, params.velocity, params.radius, 0.0);
+                    code = motion->moveJoint(target, wp.acceleration, wp.velocity, wp.radius, wp.duration);
                 else
-                    code = motion->moveLine(target, params.acceleration, params.velocity, params.radius, 0.0);
+                    code = motion->moveLine(target, wp.acceleration, wp.velocity, wp.radius, wp.duration);
                 LOG_INFO("SDK result point=%zu/%zu method=%s code=%d%s",
                          point_index,
                          waypoints.size(),
@@ -232,7 +232,7 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                     for (size_t i = 0; i < waypoints.size(); ++i)
                     {
                         check_state();
-                        if (send(waypoints[i], i + 1, true))
+                        if (send(universal_waypoints[i], i + 1))
                             wait_motion(-1);
                     }
                 }
@@ -267,7 +267,7 @@ Result AuboPlugin::MoveX(const std::vector<LocWaypoint>& waypoints) noexcept
                                 const int next_line = line + 1;
                                 if (runtime->setLabel(next_line, "waypoint " + std::to_string(i + 1)) != 0)
                                     throw std::runtime_error("runtime setLabel failed");
-                                if (send(waypoints[i], i + 1, true))
+                                if (send(universal_waypoints[i], i + 1))
                                 {
                                     line = next_line;
                                     any = true;
